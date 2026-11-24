@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>MeditechUpdater</RootNamespace>
+    <AssemblyName>MeditechUpdater</AssemblyName>
+    <Version>0.1.2</Version>
+    <InvariantGlobalization>true</InvariantGlobalization>
+
+    <!-- One small native exe (a few MB): no .NET install needed, starts instantly at login. -->
+    <PublishAot>true</PublishAot>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <OptimizationPreference>Size</OptimizationPreference>
+    <StackTraceSupport>false</StackTraceSupport>
+    <UseSystemResourceKeys>true</UseSystemResourceKeys>
+    <DebugType>none</DebugType>
+    <!-- The SDK on the build PC (9.0.312) brings ILCompiler 9.0.14, which has a known high-severity
+         advisory (GHSA-p3jp-9v83-76w9). Pin a patched runtime + compiler; raise both together. -->
+    <RuntimeFrameworkVersion>9.0.23</RuntimeFrameworkVersion>
+  </PropertyGroup>
+
+</Project>

@@ -1,0 +1,15 @@
+# Build output
+bin/
+obj/
+dist/
+
+# IDE / OS
+.vs/
+.vscode/
+.idea/
+*.user
+Thumbs.db
+.DS_Store
+
+# Never commit the signing key
+*.pem
