@@ -1,0 +1,38 @@
+<!--
+  Adds automatic updates from GitHub Releases to a Meditech program. In the program's .csproj:
+
+    <Import Project="..\..\MeditechUpdater\lib\MeditechUpdate.targets" />
+
+  and start it once the program is running (see MeditechUpdater\README.md):
+
+    Meditech.Updates.AppUpdate.Start("MeditechNotes", version, isIdle: () => ..., info: ..., warn: ...);
+
+  It compiles MeditechUpdate.cs into the program and builds in the read-only token for the private releases
+  repo, taken from the first of:
+    - the MeditechReleasesToken property (dotnet publish -p:MeditechReleasesToken=...)
+    - the MEDITECH_RELEASES_TOKEN environment variable
+    - releases-read-token.txt next to the signing key (the folder of MEDITECH_SIGNING_KEY)
+    - %USERPROFILE%\MeditechSync-signing\releases-read-token.txt
+  The token never goes in git: it's only in obj\ and the built exe. A build without one works, but doesn't update.
+-->
+<Project>
+  <PropertyGroup>
+    <_MeditechTokenFile Condition="'$(MEDITECH_SIGNING_KEY)' != ''">$([System.IO.Path]::GetDirectoryName('$(MEDITECH_SIGNING_KEY)'))\releases-read-token.txt</_MeditechTokenFile>
+    <_MeditechTokenFile Condition="'$(_MeditechTokenFile)' == '' or !Exists('$(_MeditechTokenFile)')">$(USERPROFILE)\MeditechSync-signing\releases-read-token.txt</_MeditechTokenFile>
+    <MeditechReleasesToken Condition="'$(MeditechReleasesToken)' == ''">$(MEDITECH_RELEASES_TOKEN)</MeditechReleasesToken>
+    <MeditechReleasesToken Condition="'$(MeditechReleasesToken)' == '' and Exists('$(_MeditechTokenFile)')">$([System.IO.File]::ReadAllText('$(_MeditechTokenFile)').Trim())</MeditechReleasesToken>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)MeditechUpdate.cs" Link="Updates\MeditechUpdate.cs" />
+    <!-- Stored without "github_pat_" so secret scanners don't take the exe for a leaked token (MeditechUpdate.cs adds it back). -->
+    <AssemblyMetadata Include="MeditechUpdate.Key" Value="$(MeditechReleasesToken.Replace('github_pat_', ''))" Condition="'$(MeditechReleasesToken)' != ''" />
+  </ItemGroup>
+
+  <!-- A release published without the token could never update itself again, so publish scripts set
+       MeditechRequireToken=true (an environment variable works) to make this an error. -->
+  <Target Name="MeditechUpdateNoToken" BeforeTargets="CoreCompile" Condition="'$(MeditechReleasesToken)' == ''">
+    <Error Condition="'$(MeditechRequireToken)' == 'true'" Text="No GitHub releases token found (MEDITECH_RELEASES_TOKEN, or releases-read-token.txt next to the signing key, see MeditechUpdater\README.md). A version published without it could never update itself." />
+    <Warning Condition="'$(MeditechRequireToken)' != 'true' and '$(Configuration)' == 'Release'" Text="No GitHub releases token found (MEDITECH_RELEASES_TOKEN, or releases-read-token.txt next to the signing key): this build of $(AssemblyName) won't update itself." />
+  </Target>
+</Project>

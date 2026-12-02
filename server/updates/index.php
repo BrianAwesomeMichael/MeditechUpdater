@@ -46,7 +46,7 @@ function ago($iso)
   code { font-size:12px; }
 </style></head><body>
 <h1>Meditech Updates</h1>
-<p>What MeditechUpdater reports from each PC. PCs check in when they start and every 6 hours while on the office network or VPN.</p>
+<p>What each Meditech program reports from each PC. Programs check GitHub for updates when they start and every 6 hours, and report here when they can reach the office network.</p>
 
 <h2>Published</h2>
 <div class="wrap"><table>

@@ -2,22 +2,20 @@
 /**
  * updates/api.php   (deploy to J:\htdocs\Meditech\updates\api.php)
  *
- * Central update service for Meditech's own Windows programs. MeditechUpdater (on each PC) asks here
- * what's newer; publish.ps1 (on the build PC) puts each program's signed installer in apps/<AppId>/.
+ * The 201 side of Meditech's program updates. The updates themselves come from GitHub Releases (each program
+ * checks them with MeditechUpdater\lib\MeditechUpdate.cs); this only keeps the version page and a download
+ * link for new PCs. publish.ps1 writes apps/<AppId>/latest.json and apps/<AppId>/<AppId>-Setup.exe.
  *
- *   GET ?action=check&machine=PC&user=name&apps=AppA:1.2.3;AppB:0.4.0
- *        Records this PC's check-in and returns {"ok":true,"updates":[{app, version, url, size, sha256,
- *        signature, args, notes}]}: only programs the PC has, only newer versions, only if that program's
- *        rollout includes this PC.
+ *   GET ?action=checkin&machine=PC&user=name&app=MeditechSync&version=0.2.2
+ *        A program reporting its version (when 201 can be reached), for the version page.
  *   GET ?action=clients   Every PC/user's last check-in and program versions.
  *   GET ?action=catalog   Each program's published version and rollout.
+ *   GET ?action=check&...  Used by the old separate Meditech Updater (0.1.x) only.
  *
- * apps/<AppId>/latest.json (written by publish.ps1):
+ * apps/<AppId>/latest.json (a copy of the GitHub release's release.json):
  *   { "app": "MeditechSync", "rollout": "all" | "pilot" | "paused", "pilot": ["ART-PC-04", ...],
  *     "version", "file", "size", "sha256", "signature", "args", "notes", "published" }
  *
- * Nothing here is trusted by the PCs: MeditechUpdater checks every installer's signature with the key
- * built into it, so changing these files can't make PCs run anything that wasn't signed on the build PC.
  * Like the other services on 201 there's no login: it's only reachable on the office LAN / VPN.
  */
 
@@ -126,6 +124,39 @@ if ($action === 'check')
         );
     }
     upd_out(array('ok' => true, 'updates' => $updates));
+}
+
+// ---------------------------------------------------------------------
+// GET ?action=checkin&machine=PC&user=name&app=MeditechSync&version=0.2.2
+// Each program checks GitHub for its own updates (lib\MeditechUpdate.cs) and then reports its version here, for
+// the version page. Programs a PC/user reported before are kept.
+if ($action === 'checkin')
+{
+    $machine = isset($_GET['machine']) ? upd_name($_GET['machine']) : '';
+    $user    = isset($_GET['user']) ? upd_name($_GET['user']) : '';
+    $id      = isset($_GET['app']) ? upd_id($_GET['app']) : '';
+    $v       = isset($_GET['version']) ? upd_ver($_GET['version']) : '';
+    if ($machine === '' || $user === '' || $id === '' || $v === '') upd_out(array('ok' => false, 'error' => 'machine, user, app and version required'), 400);
+
+    $lock = fopen(UPD_DATA . DIRECTORY_SEPARATOR . 'clients.json.lock', 'c');
+    if ($lock) flock($lock, LOCK_EX);
+    $clients = upd_read(UPD_DATA . DIRECTORY_SEPARATOR . 'clients.json', array());
+    $key = $machine . '|' . $user;
+    $c = isset($clients[$key]) && is_array($clients[$key]) ? $clients[$key] : array('apps' => array());
+    $apps = isset($c['apps']) && is_array($c['apps']) ? $c['apps'] : array();
+    $apps[$id] = $v;
+    if (count($apps) <= 50) {
+        $clients[$key] = array(
+            'machine'    => $machine,
+            'user'       => $user,
+            'ip'         => isset($_SERVER['REMOTE_ADDR']) ? $_SERVER['REMOTE_ADDR'] : '',
+            'checked_in' => date('c'),
+            'apps'       => $apps,
+        );
+        upd_write(UPD_DATA . DIRECTORY_SEPARATOR . 'clients.json', $clients);
+    }
+    if ($lock) { flock($lock, LOCK_UN); fclose($lock); }
+    upd_out(array('ok' => true));
 }
 
 // ---------------------------------------------------------------------

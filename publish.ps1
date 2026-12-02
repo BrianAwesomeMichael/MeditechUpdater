@@ -1,115 +1,173 @@
 <#
-Publishes a program's installer to the 201 server, signed, so Meditech Updater installs it on every PC
-that has the program (within ~6 hours of being on the office network or VPN, once the program is idle).
+Publishes a Meditech program's installer as a GitHub release, so every PC that has the program installs it.
 
-  .\publish.ps1 -App MeditechSync -Installer ..\MeditechSync\dist\installer\MeditechSync-Setup-0.2.0.exe
+  .\publish.ps1 -App MeditechSync -Installer <setup.exe>                                  # to everyone
+  .\publish.ps1 -App MeditechSync -Installer <setup.exe> -Pilot "ART-PC-04,ART-PC-07"     # only these PCs
   .\publish.ps1 -App MeditechSync -Installer <setup.exe> -Notes "Fixes the sign-in loop"
-  .\publish.ps1 -App MeditechSync -Installer <setup.exe> -Pilot "ART-PC-04,ART-PC-07"   # only these PCs for now
+  .\publish.ps1 -App MeditechSync -SetRollout all          # the newest version: pilot went fine, everyone
+  .\publish.ps1 -App MeditechSync -SetRollout paused       # stop offering it (PCs that have it keep it)
+  .\publish.ps1 -App MeditechSync -SetRollout pilot -Pilot "ART-PC-04"
+  .\publish.ps1 -App MeditechSync -Published               # prints the newest published version
 
-Change who gets what's already published (nothing is uploaded):
-  .\publish.ps1 -App MeditechSync -SetRollout all       # pilot went fine: everyone
-  .\publish.ps1 -App MeditechSync -SetRollout paused    # stop offering it (PCs that have it keep it)
+What it does:
+  - Signs the installer with the signing key (tools\sign). PCs refuse anything not signed with it.
+  - Makes the release "<App>-v<version>" in the private repo BrianAwesomeMichael/MeditechReleases with the
+    installer and release.json (version, size, SHA-256, signature, who gets it, install arguments, notes).
+  - Keeps that program's newest 5 releases.
+  - Copies the installer to 201 for new PCs (http://192.168.1.201/Meditech/updates/apps/<App>/<App>-Setup.exe)
+    and release.json for the version page, if J: can be reached. Skipped (with a warning) if it can't.
 
-- -App is the program's id: the name it registers under HKCU\Software\Meditech\Apps\<App>.
-- -Version defaults to the installer's version. PCs only install a version newer than theirs, so to undo a
-  bad version, publish a newer number built from the good code.
-- -InstallArgs are what the updater runs the installer with (default: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART).
-- The installer is signed with the key in $env:MEDITECH_SIGNING_KEY, or -KeyFile, or
-  %USERPROFILE%\MeditechSync-signing\update-signing-key.pem. Keep that file private and backed up: anyone
-  with it can push a program to every PC, and without it PCs can't be updated.
-- Also puts the installer at apps\<App>\<App>-Setup.exe for new PCs:
-  http://192.168.1.201/Meditech/updates/apps/<App>/<App>-Setup.exe
+The version comes from the installer file, or -Version. PCs only install a newer version than they have. To undo
+a bad version, publish a newer number built from the good code.
+
+Needs: the GitHub CLI signed in (winget install GitHub.cli; gh auth login), the .NET 9 SDK, and the signing key:
+$env:MEDITECH_SIGNING_KEY, or -KeyFile, or %USERPROFILE%\MeditechSync-signing\update-signing-key.pem.
+Keep the key private and backed up. Anyone with it can push a program to every PC.
 #>
 [CmdletBinding(DefaultParameterSetName = 'Publish')]
 param(
-    [Parameter(Mandatory = $true)][ValidatePattern('^[A-Za-z0-9_.-]+$')][string]$App,
+    [Parameter(Mandatory = $true)][ValidatePattern('^[A-Za-z0-9._-]+$')][string]$App,
     [Parameter(ParameterSetName = 'Publish', Mandatory = $true)][string]$Installer,
-    [Parameter(ParameterSetName = 'Publish')][string]$Version,
+    [string]$Version,
     [Parameter(ParameterSetName = 'Publish')][string]$Notes = "",
-    [Parameter(ParameterSetName = 'Publish')][string]$Pilot,
+    [string]$Pilot,
     [Parameter(ParameterSetName = 'Publish')][string]$InstallArgs = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART",
     [Parameter(ParameterSetName = 'Rollout', Mandatory = $true)][ValidateSet('all', 'pilot', 'paused')][string]$SetRollout,
+    [Parameter(ParameterSetName = 'Show', Mandatory = $true)][switch]$Published,
+    [string]$Repo = $(if ($env:MEDITECH_RELEASES_REPO) { $env:MEDITECH_RELEASES_REPO } else { 'BrianAwesomeMichael/MeditechReleases' }),
     [string]$ServerFolder = $(if ($env:MEDITECH_UPDATES) { $env:MEDITECH_UPDATES } else { 'J:\htdocs\Meditech\updates' }),
-    [string]$KeyFile = $(if ($env:MEDITECH_SIGNING_KEY) { $env:MEDITECH_SIGNING_KEY } else { "$HOME\MeditechSync-signing\update-signing-key.pem" })
+    [string]$KeyFile = $(if ($env:MEDITECH_SIGNING_KEY) { $env:MEDITECH_SIGNING_KEY } else { "$HOME\MeditechSync-signing\update-signing-key.pem" }),
+    [int]$Keep = 5
 )
 $ErrorActionPreference = 'Stop'
-$dir = Join-Path $ServerFolder "apps\$App"
-$latestPath = Join-Path $dir 'latest.json'
 $utf8 = New-Object System.Text.UTF8Encoding $false
 
-function Save-Latest($latest) {
-    $tmp = "$latestPath.tmp"
-    [IO.File]::WriteAllText($tmp, ($latest | ConvertTo-Json -Depth 5), $utf8)
-    Move-Item $tmp $latestPath -Force   # PCs see the old or the new file, never half of one
+$gh = (Get-Command gh -ErrorAction SilentlyContinue).Source
+if (-not $gh) { $gh = @("$env:ProgramFiles\GitHub CLI\gh.exe", "$env:LOCALAPPDATA\Programs\GitHub CLI\gh.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1 }
+if (-not $gh) { throw "The GitHub CLI isn't installed (winget install GitHub.cli, then gh auth login)." }
+function Invoke-Gh {
+    $out = & $gh @args
+    if ($LASTEXITCODE -ne 0) { throw "gh $($args -join ' ') failed (exit $LASTEXITCODE)." }
+    $out
 }
 
-# ---- only change the rollout --------------------------------------------------------------------------
-if ($PSCmdlet.ParameterSetName -eq 'Rollout') {
-    if (-not (Test-Path $latestPath)) { throw "$App isn't published ($latestPath doesn't exist)." }
-    $latest = Get-Content $latestPath -Raw | ConvertFrom-Json
-    $latest.rollout = $SetRollout
-    Save-Latest $latest
-    Write-Host "$App $($latest.version): rollout is now '$SetRollout'."
-    return
+# This program's releases, newest first: @{ Tag; Version }
+function Get-Releases {
+    $json = Invoke-Gh release list -R $Repo --limit 500 --exclude-drafts --json tagName
+    $prefix = "$App-v"
+    $list = ($json -join "`n") | ConvertFrom-Json   # PowerShell 5 hands an array over as one object: unwrap it below
+    @(@($list) | ForEach-Object { $_ } | ForEach-Object { [string]$_.tagName } |
+        Where-Object { $_ -and $_.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) } |
+        ForEach-Object { $v = $null; if ([version]::TryParse($_.Substring($prefix.Length), [ref]$v)) { [pscustomobject]@{ Tag = $_; Version = $v } } } |
+        Sort-Object Version -Descending)
 }
 
-# ---- publish --------------------------------------------------------------------------------------------
-if (-not (Test-Path $Installer)) { throw "No installer at $Installer." }
-$Installer = (Resolve-Path $Installer).Path
-if (-not (Test-Path $KeyFile)) { throw "No signing key at $KeyFile (set MEDITECH_SIGNING_KEY or pass -KeyFile)." }
-if (-not (Test-Path $ServerFolder)) { throw "Can't reach the server folder $ServerFolder (pass -ServerFolder or set MEDITECH_UPDATES)." }
+function Save-Json($obj, $path) { [IO.File]::WriteAllText($path, ($obj | ConvertTo-Json -Depth 5), $utf8) }
 
-if (-not $Version) { $Version = ((Get-Item $Installer).VersionInfo.ProductVersion -split '[+ ]')[0] }
-$Version = ([version]$Version).ToString(3)
-if (Test-Path $latestPath) {
-    $old = Get-Content $latestPath -Raw | ConvertFrom-Json
-    if ([version]$Version -le [version]$old.version) { throw "$App $Version isn't newer than the published $($old.version)." }
+# Copies release.json (and the installer) to 201 for the version page and new PCs. Optional.
+function Copy-To201($manifest, $installerPath) {
+    if (-not (Test-Path $ServerFolder)) { Write-Warning "Can't reach ${ServerFolder}: 201's version page and download link aren't updated."; return }
+    try {
+        $dir = Join-Path $ServerFolder "apps\$App"
+        New-Item -ItemType Directory -Force $dir | Out-Null
+        if ($installerPath) {
+            $stable = Join-Path $dir "$App-Setup.exe"
+            Copy-Item $installerPath "$stable.tmp" -Force
+            Move-Item "$stable.tmp" $stable -Force
+            Get-ChildItem $dir -Filter "$App-*-Setup.exe" | Remove-Item -Force   # left by the old 201 updater
+        }
+        $copy = [ordered]@{}; $manifest.PSObject.Properties | ForEach-Object { $copy[$_.Name] = $_.Value }
+        $copy.file = "$App-Setup.exe"
+        Save-Json $copy (Join-Path $dir 'latest.json.tmp')
+        Move-Item (Join-Path $dir 'latest.json.tmp') (Join-Path $dir 'latest.json') -Force
+    }
+    catch { Write-Warning "Couldn't update 201 (${ServerFolder}): $($_.Exception.Message)" }
 }
-
-# Signed by the updater itself, so a key it doesn't trust can't be used by mistake.
-$signer = Join-Path $PSScriptRoot 'dist\app\MeditechUpdater.exe'
-if (-not (Test-Path $signer)) { throw "Build the updater first (.\build.ps1): $signer is used to sign." }
-$sigJson = Join-Path $env:TEMP "meditech-sign-$PID.json"
-# Run from a local copy: started from a network drive (Z:), Windows stops to ask "Do you want to run this file?".
-$localSigner = Join-Path $env:TEMP "meditech-signer-$PID.exe"
-Copy-Item $signer $localSigner -Force
-try {
-    $p = Start-Process $localSigner -ArgumentList '--sign', $App, "`"$Installer`"", $Version, "`"$KeyFile`"", "`"$sigJson`"" -Wait -PassThru
-    if ($p.ExitCode -eq 3) { throw "$KeyFile isn't the key PCs trust (Signing.PublicKey in MeditechUpdater)." }
-    if ($p.ExitCode -ne 0) { throw "Signing failed (exit $($p.ExitCode))." }
-}
-finally { Remove-Item $localSigner -ErrorAction SilentlyContinue }
-$sig = Get-Content $sigJson -Raw | ConvertFrom-Json
-Remove-Item $sigJson
-
-New-Item -ItemType Directory -Force $dir | Out-Null
-$file = "$App-$Version-Setup.exe"
-Copy-Item $Installer (Join-Path $dir $file) -Force               # the installer first, then the pointer to it
-$stable = Join-Path $dir "$App-Setup.exe"
-Copy-Item $Installer "$stable.tmp" -Force
-Move-Item "$stable.tmp" $stable -Force
 
 $pilotList = @()
 if ($Pilot) { $pilotList = @($Pilot -split '[,; ]+' | Where-Object { $_ }) }
-Save-Latest ([ordered]@{
-    app       = $App
-    rollout   = $(if ($pilotList.Count -gt 0) { 'pilot' } else { 'all' })
-    pilot     = $pilotList
-    version   = $sig.version
-    file      = $file
-    size      = $sig.size
-    sha256    = $sig.sha256
-    signature = $sig.signature
-    args      = $InstallArgs
-    notes     = $Notes
-    published = (Get-Date).ToString('s')
-})
 
-# Keep the last 3 versions' installers.
-Get-ChildItem $dir -Filter "$App-*-Setup.exe" |
-    Sort-Object { [version](($_.Name -replace "^$([regex]::Escape($App))-", '') -replace '-Setup\.exe$', '') } -Descending |
-    Select-Object -Skip 3 | Remove-Item -Force
+# ---- the newest published version -----------------------------------------------------------------------
+if ($PSCmdlet.ParameterSetName -eq 'Show') {
+    $r = Get-Releases | Select-Object -First 1
+    if ($r) { $r.Version.ToString(3) }
+    return
+}
 
-Write-Host "Published $App $($sig.version) ($([math]::Round($sig.size / 1MB, 1)) MB), rollout: $(if ($pilotList) { 'pilot ' + ($pilotList -join ', ') } else { 'all' })"
+# ---- only change who gets it -----------------------------------------------------------------------------
+if ($PSCmdlet.ParameterSetName -eq 'Rollout') {
+    $all = Get-Releases
+    if (-not $all) { throw "$App has no releases in $Repo." }
+    $rel = if ($Version) { $all | Where-Object { $_.Version -eq [version]$Version } | Select-Object -First 1 } else { $all[0] }
+    if (-not $rel) { throw "$App $Version isn't published." }
+    $tmp = Join-Path $env:TEMP "meditech-rollout-$PID"
+    New-Item -ItemType Directory -Force $tmp | Out-Null
+    try {
+        Invoke-Gh release download $rel.Tag -R $Repo -p release.json -D $tmp --clobber | Out-Null
+        $m = Get-Content (Join-Path $tmp 'release.json') -Raw | ConvertFrom-Json
+        $m.rollout = $SetRollout
+        if ($Pilot) { $m.pilot = $pilotList }
+        if ($SetRollout -eq 'pilot' -and @($m.pilot).Count -eq 0) { throw "Pilot needs -Pilot with the PC names." }
+        Save-Json $m (Join-Path $tmp 'release.json')
+        Invoke-Gh release upload $rel.Tag (Join-Path $tmp 'release.json') -R $Repo --clobber | Out-Null
+        if ($rel -eq $all[0]) { Copy-To201 $m $null }
+    }
+    finally { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+    Write-Host "$App $($rel.Version.ToString(3)): rollout is now '$SetRollout'$(if ($SetRollout -eq 'pilot') { ' (' + (@($m.pilot) -join ', ') + ')' })."
+    return
+}
+
+# ---- publish ---------------------------------------------------------------------------------------------
+if (-not (Test-Path $Installer)) { throw "No installer at $Installer." }
+$Installer = (Resolve-Path $Installer).Path
+if (-not (Test-Path $KeyFile)) { throw "No signing key at $KeyFile (set MEDITECH_SIGNING_KEY or pass -KeyFile)." }
+if (-not $Version) { $Version = ((Get-Item $Installer).VersionInfo.ProductVersion -split '[+ ]')[0] }
+$Version = ([version]$Version).ToString(3)
+$existing = Get-Releases
+if ($existing -and [version]$Version -le $existing[0].Version) { throw "$App $Version isn't newer than the published $($existing[0].Version.ToString(3))." }
+
+$tmp = Join-Path $env:TEMP "meditech-publish-$PID"
+New-Item -ItemType Directory -Force $tmp | Out-Null
+try {
+    # Sign. tools\sign refuses a key PCs don't trust.
+    $sigJson = Join-Path $tmp 'sig.json'
+    & dotnet run --project (Join-Path $PSScriptRoot 'tools\sign\MeditechSign.csproj') -c Release -v q -- $App $Installer $Version $KeyFile $sigJson
+    if ($LASTEXITCODE -eq 3) { throw "$KeyFile isn't the key PCs trust (UpdateSigning.PublicKey in lib\MeditechUpdate.cs)." }
+    if ($LASTEXITCODE -ne 0) { throw "Signing failed (exit $LASTEXITCODE)." }
+    $sig = Get-Content $sigJson -Raw | ConvertFrom-Json
+
+    $file = "$App-$Version-Setup.exe"
+    Copy-Item $Installer (Join-Path $tmp $file)
+    $manifest = [pscustomobject][ordered]@{
+        app       = $App
+        version   = $sig.version
+        file      = $file
+        size      = $sig.size
+        sha256    = $sig.sha256
+        signature = $sig.signature
+        args      = $InstallArgs
+        rollout   = $(if ($pilotList.Count -gt 0) { 'pilot' } else { 'all' })
+        pilot     = $pilotList
+        notes     = $Notes
+        published = (Get-Date).ToString('s')
+    }
+    Save-Json $manifest (Join-Path $tmp 'release.json')
+
+    $tag = "$App-v$Version"
+    $body = if ($Notes) { $Notes } else { "$App $Version" }
+    if ($pilotList) { $body += "`n`nPilot: $($pilotList -join ', ')" }
+    Invoke-Gh release create $tag (Join-Path $tmp $file) (Join-Path $tmp 'release.json') -R $Repo --title "$App $Version" --notes $body | Out-Null
+    Copy-To201 $manifest $Installer
+
+    # Keep the newest $Keep releases of this program.
+    Get-Releases | Select-Object -Skip $Keep | ForEach-Object {
+        Invoke-Gh release delete $_.Tag -R $Repo --yes --cleanup-tag | Out-Null
+        Write-Host "Removed the old release $($_.Tag)"
+    }
+}
+finally { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+
+Write-Host "Published $App $Version ($([math]::Round($sig.size / 1MB, 1)) MB), rollout: $(if ($pilotList) { 'pilot ' + ($pilotList -join ', ') } else { 'everyone' })"
+Write-Host "Release:               https://github.com/$Repo/releases/tag/$App-v$Version"
 Write-Host "Installer for new PCs: http://192.168.1.201/Meditech/updates/apps/$App/$App-Setup.exe"
 Write-Host "Who has what:          http://192.168.1.201/Meditech/updates/"

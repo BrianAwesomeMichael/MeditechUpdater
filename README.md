@@ -1,109 +1,118 @@
-# Meditech Updater
+# Meditech updates
 
-Keeps Meditech's own Windows programs up to date on every PC from one place: the 201 web server.
-Programs' installers bundle it, so it arrives with the first program a PC gets.
+Keeps Meditech's own Windows programs up to date on every PC, from anywhere with internet (no VPN needed).
+Each program updates itself from **GitHub Releases** in the private repo
+[`BrianAwesomeMichael/MeditechReleases`](https://github.com/BrianAwesomeMichael/MeditechReleases).
 
 | What | Where |
 |---|---|
-| Updater | `dist\app\MeditechUpdater.exe` (native, ~5 MB, no .NET install needed) |
-| Its installer | `dist\MeditechUpdater-Setup-<version>.exe` |
-| Server | `server\updates\` → `J:\htdocs\Meditech\updates\` |
-| Version page | http://192.168.1.201/Meditech/updates/ |
-| Source | `src\` (C#, .NET 9, NativeAOT) |
+| The update code each program includes | `lib\MeditechUpdate.cs` (+ `lib\MeditechUpdate.targets` to add it) |
+| Publishing a version | `publish.ps1` (each program's `publish-update.ps1` calls it) |
+| Signing tool | `tools\sign\` (run by `publish.ps1`) |
+| Version page + installers for new PCs | `server\updates\` → `J:\htdocs\Meditech\updates\`, http://192.168.1.201/Meditech/updates/ |
+| Programs using it | MeditechSync (`..\MeditechSync`), MeditechBackup (`..\_BACKUP_DEV`) |
 
 Not for FarmerJoe: FarmerJoe keeps its own update system (`Z:\_farm\updates`).
 
+Until 0.1.2 this repo was a separate program, Meditech Updater, that updated the others from 201. It's in git
+history. MeditechSync 0.2.2's installer removes it from PCs that have it.
+
 ## How it works
 
-1. **Each program's installer registers the program** under `HKCU\Software\Meditech\Apps\<AppId>`, with
-   `Version`, `InstallDir` and `Exe`. It's rewritten on every install, so it always says what's there.
-2. **It installs the updater too**, as a ticked option (`installer\BundleUpdater.iss`). The updater installs per
-   user in `%LOCALAPPDATA%\Programs\MeditechUpdater` and starts at login (HKCU Run). It registers itself as
-   `MeditechUpdater` the same way.
-3. **The updater checks the server** a minute after starting, then every 6 hours. If the server can't be
-   reached (out of the office, off VPN) it tries again every 30 minutes. It sends
-   `api.php?action=check&machine=&user=&apps=MeditechSync:0.2.1;MeditechUpdater:0.1.2`, which is also the PC's
-   check-in for the version page.
-4. **The server offers newer versions** of programs the PC has, if that program's rollout includes the PC.
-5. **The updater checks each offer's signature** with the key built into it, then downloads the installer
-   (to `%LOCALAPPDATA%\MeditechUpdater\downloads`) and checks its size and SHA-256.
-6. **It waits until the program is idle.** A program can say it's busy with a manual-reset event named
-   `Local\Meditech.<AppId>.Idle`, which it keeps set while it's fine to close it. MeditechSync clears it while
-   it syncs or its window is open. A program that's not running, or doesn't use the event, counts as idle.
-7. **It runs the installer silently**: `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`, or whatever was published
-   with `-InstallArgs`. The installer closes the program, installs it, starts it again and updates the
-   registered version. The updater checks that version and checks in again.
-8. **Its own update goes last.** It starts its own installer and exits; that installer starts the new copy.
+1. **Publishing** (`publish.ps1`) signs the installer and makes a release tagged `<App>-v<version>` with two files:
+   the installer and `release.json` (version, size, SHA-256, signature, install arguments, notes, and who gets it).
+2. **Each program checks** a minute after it starts, then every 6 hours (every 30 minutes while GitHub can't be
+   reached). It reads its own tags (`<App>-v*`) and the release of each newer one, using a read-only token built into it.
+3. **It takes the newest version offered to this PC:** `"rollout": "all"`, or `"pilot"` with this PC's name in
+   `"pilot"`. `"paused"` isn't offered.
+4. **It checks the signature** in release.json against the public key in `MeditechUpdate.cs`, downloads the
+   installer to `%LOCALAPPDATA%\Meditech\Updates\<App>\`, and checks its size and SHA-256.
+5. **It waits until the program isn't busy** (the program decides: MeditechSync when nothing syncs and the window is
+   closed, MeditechBackup between jobs), then runs the installer silently (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`).
+   The installer closes the program, installs it and starts it again.
+6. **On the next start** it logs whether that worked. A version that didn't install is tried again 6 hours later.
+7. **It reports its version to 201** (`api.php?action=checkin`) for the version page, when 201 can be reached.
 
-If an install fails, it's retried 6 hours later. Everything is logged in `%LOCALAPPDATA%\MeditechUpdater\logs\`
-(kept 30 days).
+Everything goes in the program's own log, as lines starting with `Updates:`.
 
-`MeditechUpdater.exe --check-now` checks straight away: it tells the running copy to, or does one round
-itself. Add `--force` to install even into a busy program. The Start menu has no entry for it; MeditechSync's
-**Settings → Check for updates** runs this. So can the farm console, on every PC at once.
+## Security
 
-## Publishing (on the build PC)
+- **The signing key** (`update-signing-key.pem`, kept out of git) signs every installer. PCs refuse anything else,
+  even from the releases repo, so someone who gets into the GitHub account still can't push a program to the PCs.
+  **Keep it private and backed up.** Without it, PCs can't be updated: every program would need reinstalling by
+  hand with a new key in `UpdateSigning.PublicKey`.
+- **The read token** is a fine-grained GitHub token with only *Contents: read* on `MeditechReleases`. It's built into
+  every exe, so anyone with a copy of an exe could dig it out and download the installers. It can't see any other
+  repo or change anything.
+  - It's stored in the exe without its `github_pat_` start, so GitHub's leak scanners don't revoke it by mistake.
+  - **If it's revoked or replaced:** put the new one in `releases-read-token.txt` (below) and publish each program.
+    PCs whose copy has the old token can be given the new one without reinstalling: `%ProgramData%\Meditech\releases-token.txt`,
+    or `HKCU\Software\Meditech\Updates` value `Token`, or the `MEDITECH_RELEASES_TOKEN` environment variable.
+- The source stays private: the releases repo only holds installers and release.json.
+
+## Setup on the build PC (once)
+
+1. **GitHub CLI**, signed in to the account that owns the releases repo: `winget install GitHub.cli`, `gh auth login`.
+2. **The signing key:** set `MEDITECH_SIGNING_KEY` to its path (User environment variable), or keep it in
+   `%USERPROFILE%\MeditechSync-signing\update-signing-key.pem`.
+3. **The read token:** save it as `releases-read-token.txt` in the same folder as the signing key. Builds pick it up
+   from there (or from `MEDITECH_RELEASES_TOKEN`). Publish scripts refuse to build without it.
+4. The .NET 9 SDK and Inno Setup 6 (`winget install JRSoftware.InnoSetup`).
+
+## Publishing
+
+Normally through the program's own script, which bumps the version, builds and calls `publish.ps1`:
 
 ```
-.\build.ps1                                   # the updater + its installer (after changing it)
+..\MeditechSync\publish-update.ps1 [-Notes "..."] [-Pilot "ART-PC-04,ART-PC-07"]
+..\_BACKUP_DEV\publish-update.ps1 [-Notes "..."]
+```
+
+`publish.ps1` itself:
+
+```
 .\publish.ps1 -App MeditechSync -Installer <setup.exe>                    # to everyone
 .\publish.ps1 -App MeditechSync -Installer <setup.exe> -Pilot "ART-PC-04,ART-PC-07"   # only these PCs
-.\publish.ps1 -App MeditechSync -Installer <setup.exe> -Notes "Fixes the sign-in loop"
-.\publish.ps1 -App MeditechSync -SetRollout all                           # pilot went fine: everyone
+.\publish.ps1 -App MeditechSync -SetRollout all                           # the newest version: everyone
 .\publish.ps1 -App MeditechSync -SetRollout paused                        # stop offering it
-.\publish.ps1 -App MeditechUpdater -Installer dist\MeditechUpdater-Setup-<version>.exe   # the updater itself
+.\publish.ps1 -App MeditechSync -Published                                # prints the newest published version
 ```
 
-- **What publishing does:** signs the installer, puts it in `J:\htdocs\Meditech\updates\apps\<App>\` with
-  `latest.json`, and keeps the last 3 versions.
-- **Installer for new PCs:** `apps\<App>\<App>-Setup.exe` is always the newest:
-  http://192.168.1.201/Meditech/updates/apps/MeditechSync/MeditechSync-Setup.exe
-- **Version:** comes from the installer file, or `-Version`. PCs only install a newer version than they have.
+- **Version:** from the installer file, or `-Version`. PCs only install a newer version than they have.
   To undo a bad version, publish a newer number built from the good code.
-- **MeditechSync:** its `publish-update.ps1` bumps its version, builds and calls this.
-- **The signing key:** `$env:MEDITECH_SIGNING_KEY`, or `-KeyFile`, or `%USERPROFILE%\MeditechSync-signing\update-signing-key.pem`.
-  - It's the same key MeditechSync's old built-in updater used. Its public half is `Signing.PublicKey`.
-  - PCs refuse anything not signed with it, even if someone changes files on the web server (it's plain http).
-  - **Keep it private and backed up.** Anyone with it can push a program to every PC. Without it, PCs can't be
-    updated: every PC would need the updater reinstalled by hand with a new key.
-- **Server folder:** `J:\htdocs\Meditech\updates`, or `$env:MEDITECH_UPDATES`, or `-ServerFolder`.
+- **Kept:** each program's newest 5 releases.
+- **201:** it also copies the installer to `J:\htdocs\Meditech\updates\apps\<App>\<App>-Setup.exe` (the link for new
+  PCs) and release.json to `latest.json` there (for the version page). If J: can't be reached it warns and carries on.
 
 ## Adding another program
 
 1. **Give it an id** (letters, digits, `.`, `_`, `-`), e.g. `MeditechNotes`.
-2. **Its Inno Setup installer must:**
-   - register it in `[Registry]` (see the top of `installer\BundleUpdater.iss`);
-   - close the running program first (e.g. `taskkill` in `PrepareToInstall`, as `MeditechSync.iss` does);
-   - start it again after a silent install (a `[Run]` entry without `skipifsilent`);
-   - bundle the updater: `#ifdef UpdaterSetup` / `#include "...\BundleUpdater.iss"` / `#endif`, built with
-     `ISCC /DUpdaterSetup=<MeditechUpdater-Setup.exe>`.
-3. **Install it per user**, or into a folder the person can write to. The updater runs as the person, not as
-   admin, so a per-machine installer that needs admin would stop at a UAC prompt.
-4. **Optional:** set and clear `Local\Meditech.<AppId>.Idle` (see `MeditechSync\src\Core\UpdaterLink.cs`) if
-   it shouldn't be closed while it works.
-5. **Publish it** with `publish.ps1 -App <id>`.
-
-## Server (`server\updates\` → `J:\htdocs\Meditech\updates\`)
-
-- `api.php?action=check` returns the offers and records the check-in.
-- `api.php?action=clients` lists every PC/user and their program versions.
-- `api.php?action=catalog` lists what's published and to whom.
-- `index.php` is the version page. A version is orange where it's older than the published one.
-- `apps\<App>\` holds `latest.json` and the installers, written by `publish.ps1`.
-- `data\clients.json` holds the check-ins. `data\.htaccess` (`Require all denied`) keeps it off the web.
-
-There's no login, like the other services on 201: it's only reachable on the office LAN / VPN. Nothing on the
-server is trusted by PCs beyond the signature.
+2. **In its .csproj:** `<Import Project="..\..\MeditechUpdater\lib\MeditechUpdate.targets" />` (this folder must sit
+   next to the program's folder, as on `Z:\...\CustomPrograms`).
+3. **When it starts:**
+   ```csharp
+   var update = Meditech.Updates.AppUpdate.Start("MeditechNotes", version,
+       isIdle: () => !busy,                 // called every 30 s on a background thread while an update waits
+       info: Log.Info, warn: Log.Warn,
+       exitApp: null,                       // optional: close tidily; the installer closes it anyway
+       whenIdle: "when nothing is open");   // ends "It installs itself ..." in update.Status
+   ```
+   `update.Status` is a line for a settings page; `update.CheckNow()` checks straight away.
+4. **Its Inno Setup installer must:** install per user or to a folder the person can write to (updates run without
+   admin); close the running program in `PrepareToInstall`; start it again after a silent install (a `[Run]` entry
+   with `Check: WizardSilent`). See `..\MeditechSync\installer\MeditechSync.iss`.
+5. **A `publish-update.ps1`** like MeditechSync's, then publish.
 
 ## Trying it out
 
-Set these before starting a test copy:
-- `MEDITECHUPDATER_DATA`: its own logs and downloads folder.
-- `MEDITECHUPDATER_REGKEY`: its own registry key instead of `Software\Meditech\Apps`.
-- `MEDITECHUPDATER_API`: another server.
+Environment variables for a test copy: `MEDITECH_UPDATE_DATA` (its downloads folder), `MEDITECH_RELEASES_REPO`
+(another repo), `MEDITECH_RELEASES_TOKEN` (another token, e.g. `gh auth token`), `MEDITECH_CHECKIN_API`.
+Publish with `-Pilot <this PC>` so no one else gets it, and delete the test release afterwards
+(`gh release delete <tag> -R BrianAwesomeMichael/MeditechReleases --cleanup-tag`).
 
-Publish with `-Pilot <this PC>` so no one else gets it.
+## Server (`server\updates\` → `J:\htdocs\Meditech\updates\`)
 
-Building needs the .NET 9 SDK, Visual Studio's C++ tools (NativeAOT) and Inno Setup 6. `build.ps1` puts
-`vswhere.exe` on PATH for the native linker. The csproj pins the runtime to 9.0.23, because the SDK's own
-ILCompiler 9.0.14 has a security advisory.
+- `index.php` is the version page. A version is orange where it's older than the published one.
+- `api.php?action=checkin` records a program's version; `?action=clients` and `?action=catalog` list them.
+- `apps\<App>\` holds `latest.json` and `<App>-Setup.exe`, written by `publish.ps1`.
+- `data\clients.json` holds the check-ins. `data\.htaccess` (`Require all denied`) keeps it off the web.
