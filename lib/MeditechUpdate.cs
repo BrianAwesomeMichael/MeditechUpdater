@@ -50,6 +50,7 @@ public sealed class AppUpdate
     readonly Func<bool> _isIdle;
     readonly Action<string> _info, _warn;
     readonly Action? _exitApp;
+    readonly Action<string>? _updated;
     readonly string _whenIdle, _token, _repo, _dir;
     readonly SemaphoreSlim _poke = new(0);
     Ready? _ready;
@@ -57,8 +58,9 @@ public sealed class AppUpdate
 
     sealed record Ready(string Version, string File, long Size, string Sha256, string Args);
 
-    AppUpdate(string appId, string version, Func<bool> isIdle, Action<string> info, Action<string> warn, Action? exitApp, string whenIdle)
+    AppUpdate(string appId, string version, Func<bool> isIdle, Action<string> info, Action<string> warn, Action? exitApp, string whenIdle, Action<string>? updated)
     {
+        _updated = updated;
         AppId = appId;
         Version = NormVersion(version);
         _isIdle = isIdle; _info = info; _warn = warn; _exitApp = exitApp; _whenIdle = whenIdle;
@@ -73,11 +75,13 @@ public sealed class AppUpdate
     /// <param name="exitApp">Called right after the installer starts, to close the program tidily. Optional: the
     /// installer closes it anyway.</param>
     /// <param name="whenIdle">Finishes "installs itself ...", e.g. "once this window is closed and nothing is syncing".</param>
+    /// <param name="updated">Called once (on a background thread) when the program starts after an update installed,
+    /// with the new version: show the person a notification.</param>
     public static AppUpdate? Start(string appId, string version, Func<bool> isIdle, Action<string> info, Action<string> warn,
-                                   Action? exitApp = null, string whenIdle = "when the program isn't busy")
+                                   Action? exitApp = null, string whenIdle = "when the program isn't busy", Action<string>? updated = null)
     {
         if (!OperatingSystem.IsWindows()) return null;
-        var u = new AppUpdate(appId, version, isIdle, info, warn, exitApp, whenIdle);
+        var u = new AppUpdate(appId, version, isIdle, info, warn, exitApp, whenIdle, updated);
         if (u._token == "")
         {
             u.Status = "Automatic updates are off: this copy was built without the GitHub token.";
@@ -182,7 +186,7 @@ public sealed class AppUpdate
             LastCheckUtc = DateTime.UtcNow;
             Status = found == null
                 ? $"Up to date (version {Version}). Checked {DateTime.Now:h:mm tt}."
-                : $"Version {found.Version} is downloaded. It installs itself {_whenIdle}.";
+                : $"Version {found.Version} is downloaded and ready (it can install even offline). It installs itself {_whenIdle}.";
             CleanDownloads();
             _ = CheckIn();
         }
@@ -286,6 +290,8 @@ public sealed class AppUpdate
             _info($"Updates: now on {Version} (installed {st.AtUtc.ToLocalTime():g})");
             try { File.Delete(StatePath); } catch { }
             CleanDownloads();
+            Status = $"Updated to version {Version} at {st.AtUtc.ToLocalTime():h:mm tt}.";
+            try { _updated?.Invoke(Version); } catch (Exception ex) { _warn("Updates: " + ex.Message); }
         }
         else _warn($"Updates: installing {st.Version} at {st.AtUtc.ToLocalTime():g} didn't work (still {Version}); it's tried again after {RetryFailed.TotalHours:0} h. The installer's log is in %TEMP% (Setup Log *.txt).");
     }
