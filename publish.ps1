@@ -14,8 +14,10 @@ What it does:
   - Makes the release "<App>-v<version>" in the private repo BrianAwesomeMichael/MeditechReleases with the
     installer and release.json (version, size, SHA-256, signature, who gets it, install arguments, notes).
   - Keeps that program's newest 5 releases.
-  - Copies the installer to 201 for new PCs (http://192.168.1.201/Meditech/updates/apps/<App>/<App>-Setup.exe)
-    and release.json for the version page, if J: can be reached. Skipped (with a warning) if it can't.
+  - Sends the installer to 201 for new PCs (http://192.168.1.201/Meditech/updates/apps/<App>/<App>-Setup.exe)
+    and release.json for the version page. It uploads them to 201's api.php over the LAN / VPN, so this works
+    from any PC; 201 only accepts them with a valid signature. If 201's web page can't be reached it copies to
+    J: instead (if this PC has J:), else it warns and carries on.
 
 The version comes from the installer file, or -Version. PCs only install a newer version than they have. To undo
 a bad version, publish a newer number built from the good code.
@@ -35,6 +37,7 @@ param(
     [Parameter(ParameterSetName = 'Rollout', Mandatory = $true)][ValidateSet('all', 'pilot', 'paused')][string]$SetRollout,
     [Parameter(ParameterSetName = 'Show', Mandatory = $true)][switch]$Published,
     [string]$Repo = $(if ($env:MEDITECH_RELEASES_REPO) { $env:MEDITECH_RELEASES_REPO } else { 'BrianAwesomeMichael/MeditechReleases' }),
+    [string]$ServerApi = $(if ($env:MEDITECH_UPDATES_API) { $env:MEDITECH_UPDATES_API } else { 'http://192.168.1.201/Meditech/updates/api.php' }),
     [string]$ServerFolder = $(if ($env:MEDITECH_UPDATES) { $env:MEDITECH_UPDATES } else { 'J:\htdocs\Meditech\updates' }),
     [string]$KeyFile = $(if ($env:MEDITECH_SIGNING_KEY) { $env:MEDITECH_SIGNING_KEY } else { "$HOME\MeditechSync-signing\update-signing-key.pem" }),
     [int]$Keep = 5
@@ -64,9 +67,49 @@ function Get-Releases {
 
 function Save-Json($obj, $path) { [IO.File]::WriteAllText($path, ($obj | ConvertTo-Json -Depth 5), $utf8) }
 
-# Copies release.json (and the installer) to 201 for the version page and new PCs. Optional.
+# Sends release.json (and the installer) to 201 for the version page and new PCs. Optional.
+# Over HTTP first (works from any PC on the LAN / VPN); the J: copy is the fallback.
 function Copy-To201($manifest, $installerPath) {
-    if (-not (Test-Path $ServerFolder)) { Write-Warning "Can't reach ${ServerFolder}: 201's version page and download link aren't updated."; return }
+    try { Send-To201 $manifest $installerPath; return }
+    catch { Write-Warning "Couldn't upload to 201 (${ServerApi}): $($_.Exception.Message)" }
+    if (-not (Test-Path $ServerFolder)) { Write-Warning "Can't reach ${ServerFolder} either: 201's version page and download link aren't updated."; return }
+    Write-Host "Copying to $ServerFolder instead."
+    Copy-To201Folder $manifest $installerPath
+}
+
+# The error message 201 sent back, if it sent one.
+function Get-201Error($err) {
+    if ($err.ErrorDetails -and $err.ErrorDetails.Message) {
+        try { $j = $err.ErrorDetails.Message | ConvertFrom-Json; if ($j.error) { return "201 says: $($j.error)" } } catch { }
+    }
+    $resp = $err.Exception.Response
+    if ($resp) {
+        try { $body = (New-Object IO.StreamReader($resp.GetResponseStream())).ReadToEnd(); $j = $body | ConvertFrom-Json; if ($j.error) { return "201 says: $($j.error)" } } catch { }
+    }
+    $err.Exception.Message
+}
+
+function Send-To201($manifest, $installerPath) {
+    $old = [Net.ServicePointManager]::Expect100Continue
+    [Net.ServicePointManager]::Expect100Continue = $false
+    try {
+        if ($installerPath) {
+            Write-Host "Uploading the installer to 201 ($([math]::Round((Get-Item $installerPath).Length / 1MB, 1)) MB)..."
+            try { $up = Invoke-RestMethod -Method Put -Uri "${ServerApi}?action=upload&app=$App" -InFile $installerPath -ContentType 'application/octet-stream' -TimeoutSec 3600 -UseBasicParsing }
+            catch { throw (Get-201Error $_) }
+            if (-not $up.ok) { throw "201 refused the installer: $($up.error)" }
+            if ($up.sha256 -ne $manifest.sha256) { throw "201 received a different file (sha256 $($up.sha256))." }
+        }
+        $body = $utf8.GetBytes(($manifest | ConvertTo-Json -Depth 5))
+        try { $r = Invoke-RestMethod -Method Post -Uri "${ServerApi}?action=publish" -Body $body -ContentType 'application/json; charset=utf-8' -TimeoutSec 120 -UseBasicParsing }
+        catch { throw (Get-201Error $_) }
+        if (-not $r.ok) { throw "201 refused release.json: $($r.error)" }
+        Write-Host "201 updated: $App $($r.version)$(if ($r.installer) { ' with its installer' }), rollout $($r.rollout)."
+    }
+    finally { [Net.ServicePointManager]::Expect100Continue = $old }
+}
+
+function Copy-To201Folder($manifest, $installerPath) {
     try {
         $dir = Join-Path $ServerFolder "apps\$App"
         New-Item -ItemType Directory -Force $dir | Out-Null

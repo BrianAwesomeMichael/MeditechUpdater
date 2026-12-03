@@ -81,8 +81,11 @@ Normally through the program's own script, which bumps the version, builds and c
 - **Version:** from the installer file, or `-Version`. PCs only install a newer version than they have.
   To undo a bad version, publish a newer number built from the good code.
 - **Kept:** each program's newest 5 releases.
-- **201:** it also copies the installer to `J:\htdocs\Meditech\updates\apps\<App>\<App>-Setup.exe` (the link for new
-  PCs) and release.json to `latest.json` there (for the version page). If J: can't be reached it warns and carries on.
+- **201:** it also sends the installer to 201 as `updates\apps\<App>\<App>-Setup.exe` (the link for new PCs) and
+  release.json as `latest.json` there (for the version page). It uploads them to `api.php` over the LAN / VPN
+  (`-ServerApi` or `MEDITECH_UPDATES_API` to change where), so any PC can publish, not only one that has J:.
+  If 201's web page can't be reached it copies to J: instead (`-ServerFolder`), and if that fails too it warns and
+  carries on.
 
 ## Adding another program
 
@@ -115,4 +118,10 @@ Publish with `-Pilot <this PC>` so no one else gets it, and delete the test rele
 - `index.php` is the version page. A version is orange where it's older than the published one.
 - `api.php?action=checkin` records a program's version; `?action=clients` and `?action=catalog` list them.
 - `apps\<App>\` holds `latest.json` and `<App>-Setup.exe`, written by `publish.ps1`.
-- `data\clients.json` holds the check-ins. `data\.htaccess` (`Require all denied`) keeps it off the web.
+- `api.php?action=upload&app=<App>` (PUT, body = the installer) and `?action=publish` (POST, body = release.json)
+  are how `publish.ps1` sends them. No password: 201 checks the signature against the same public key the PCs use
+  (`UPD_PUBLIC_KEY` in `api.php`, must match `UpdateSigning.PublicKey`), refuses a version older than the one it
+  has, and only puts an uploaded installer in place when its SHA-256 is the one the signed release.json names.
+  Uploads wait in `data\incoming\` and are deleted after 2 hours if nothing publishes them. Every publish and
+  refusal is in `data\publish.log`.
+- `data\clients.json` holds the check-ins. `data\.htaccess` (`Require all denied`) keeps `data\` off the web.
